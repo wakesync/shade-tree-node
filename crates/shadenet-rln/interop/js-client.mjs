@@ -10,11 +10,13 @@
 //   argv[2]  gateway port on 127.0.0.1
 //   argv[3]  target "host:port" (the local sink the node egresses to)
 //   argv[4]  payload to send; the sink answers "shade-tree-payload-ok:<payload>"
+//   argv[5]  optional node onion: session tickets on, pinned to that onion, two tunnels; the
+//            first proves and opens a book, the second spends a ticket without a proof
 import net from "node:net";
 import { ShadeTreeClient } from "../../../packages/node/client/shade-tree-client.mjs";
 import { cleanUp } from "../../../packages/node/lib/rln.mjs";
 
-const [gwPort, target, payload] = process.argv.slice(2);
+const [gwPort, target, payload, sessionOnion] = process.argv.slice(2);
 const secret = process.env.SHADE_TREE_SECRET;
 if (!gwPort || !target || !payload || !secret) {
   console.error("usage: SHADE_TREE_SECRET=... node js-client.mjs <gateway-port> <host:port> <payload>");
@@ -37,9 +39,8 @@ function emit(e) {
   console.error(parts.join(" "));
 }
 
-async function main() {
-  const client = new ShadeTreeClient({ secret, onion: "a".repeat(56), socksClient: plainTcp, dialAttempts: 1 });
-  const tunnel = await client.connect(target, { onEvent: emit });
+async function relay(client, text, onEvent) {
+  const tunnel = await client.connect(target, { onEvent });
   const got = [];
   const reply = new Promise((resolve, reject) => {
     tunnel.on("data", (d) => got.push(d));
@@ -47,11 +48,29 @@ async function main() {
     tunnel.on("error", reject);
     setTimeout(() => reject(new Error("no echo within 15 s")), 15_000).unref();
   });
-  tunnel.write(payload);
+  tunnel.write(text);
   const echoed = await reply;
-  const expected = `shade-tree-payload-ok:${payload}`;
+  const expected = `shade-tree-payload-ok:${text}`;
   if (echoed !== expected) throw new Error(`relayed payload mismatch: got ${JSON.stringify(echoed)}, expected ${JSON.stringify(expected)}`);
-  console.log(JSON.stringify({ accept: true, target, slot: tunnel.shadeTree?.slot ?? null, echoed }));
+  return { tunnel, echoed };
+}
+
+async function main() {
+  if (!sessionOnion) {
+    const client = new ShadeTreeClient({ secret, onion: "a".repeat(56), socksClient: plainTcp, dialAttempts: 1 });
+    const { tunnel, echoed } = await relay(client, payload, emit);
+    console.log(JSON.stringify({ accept: true, target, slot: tunnel.shadeTree?.slot ?? null, echoed }));
+    return;
+  }
+  const client = new ShadeTreeClient({ secret, onion: sessionOnion, socksClient: plainTcp, dialAttempts: 1, sessionTickets: true });
+  const events = [];
+  const onEvent = (e) => { events.push(e); emit(e); };
+  const first = await relay(client, `${payload}-1`, onEvent);
+  const second = await relay(client, `${payload}-2`, onEvent);
+  const proofs = events.filter((e) => e.phase === "prove" && e.status === "start").length;
+  const opened = events.filter((e) => e.phase === "session" && e.status === "opened").map((e) => e.class);
+  const tickets = [first.tunnel.shadeTree?.ticket, second.tunnel.shadeTree?.ticket];
+  console.log(JSON.stringify({ accept: true, target, proofs, opened, tickets }));
 }
 
 main()

@@ -20,9 +20,12 @@ SINK_PORT="${SHADE_TREE_JS_CLIENT_TEST_SINK_PORT:-19445}"
 TARGET="127.0.0.1:${SINK_PORT}"
 SECRET="${SHADE_TREE_JS_CLIENT_TEST_SECRET:-34567890123456789012}"
 
-GW_PID="" ; SINK_PID=""
+SESSION_GW_PORT="${SHADE_TREE_JS_CLIENT_TEST_SESSION_GATEWAY_PORT:-18446}"
+
+GW_PID="" ; SESSION_GW_PID="" ; SINK_PID=""
 cleanup() {
   [ -n "$GW_PID" ]   && kill "$GW_PID"   2>/dev/null || true
+  [ -n "$SESSION_GW_PID" ] && kill "$SESSION_GW_PID" 2>/dev/null || true
   [ -n "$SINK_PID" ] && kill "$SINK_PID" 2>/dev/null || true
   rm -rf "$WORK"
 }
@@ -62,3 +65,36 @@ fi
 
 echo
 echo "== ADR 0014 CONFORMANCE OK: the Rust node ACCEPTED the JavaScript client's envelope and relayed its payload =="
+
+# Session tickets (ADR 0011, ADR 0013): a book binds to the node's onion, so this node gets a
+# real onion identity. The client, pinned to that onion, asks for research-v2 first; one proof
+# opens the book and the second tunnel spends ticket 1 without a proof.
+echo
+echo "== start the Rust node with session tickets on =="
+node "$REPO/packages/node/bootnode/keygen.mjs" "$WORK/hs" --label js-client-session > /dev/null
+SESSION_ONION="$(sed 's/\.onion$//' "$WORK/hs/hostname")"
+SHADE_TREE_MEMBERS_FILE="$MEMBERS" \
+SHADE_TREE_GATEWAY_PORT="$SESSION_GW_PORT" \
+SHADE_TREE_EGRESS_ALLOW="$TARGET" \
+SHADE_TREE_ALLOW_PRIVATE_TARGETS=1 \
+SHADE_TREE_BANNER=never \
+SHADENET_SESSION_TICKETS=1 \
+SHADE_TREE_GW_IDENTITY="$WORK/hs/identity.local.json" \
+  $GATEWAY_CMD > "$WORK/session-gw.log" 2>&1 &
+SESSION_GW_PID=$!
+node "$HERE/wait-log.mjs" "$WORK/session-gw.log" "gateway up on" 30000
+
+echo "== JavaScript client, session tickets on: one proof opens a research-v2 book, two tunnels =="
+set +e
+SHADE_TREE_SECRET="$SECRET" SHADE_TREE_MEMBERS_FILE="$MEMBERS" SHADE_TREE_SLOT_STATE_DIR="$WORK/slots" \
+  node "$HERE/js-client.mjs" "$SESSION_GW_PORT" "$TARGET" "interop-session" "$SESSION_ONION" > "$WORK/session-client.out"
+CLIENT_RC=$?
+set -e
+echo "--- client result ---"; cat "$WORK/session-client.out"
+echo "--- node log ---"; cat "$WORK/session-gw.log"
+if [ "$CLIENT_RC" -ne 0 ] || ! grep -q '"proofs":1,"opened":\["research-v2"\],"tickets":\[0,1\]' "$WORK/session-client.out"; then
+  echo "JS CLIENT SESSION -> RUST NODE FAILED (rc=$CLIENT_RC)"; exit 1
+fi
+
+echo
+echo "== ADR 0014 CONFORMANCE OK: the JavaScript client opened a research-v2 book at the Rust node and spent a ticket from it =="
