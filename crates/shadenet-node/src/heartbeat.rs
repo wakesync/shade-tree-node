@@ -3,7 +3,7 @@
 //! real configuration as signed capabilities. An Elder's entry is soft state with a TTL, so a
 //! node that stops announcing ages out on its own; that is what `retire` relies on.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -297,6 +297,16 @@ pub(crate) struct Heartbeat {
     operator: Option<(String, String)>,
     registry: Arc<Registry>,
     drain: Arc<drain::Flag>,
+    /// Each Elder's latest answer, in `settings.bootnodes` order.
+    answers: Mutex<Vec<Answer>>,
+}
+
+/// An Elder's latest answer since the heartbeat started (issue 428).
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Pending,
+    Accepted,
+    NotAccepted,
 }
 
 impl Heartbeat {
@@ -345,6 +355,12 @@ impl Heartbeat {
             bootnodes.len() as f64,
         );
         registry.gauge("shade_tree_heartbeat_elders_accepted", &[], 0.0);
+        registry.gauge(
+            "shade_tree_heartbeat_elders_pending",
+            &[],
+            bootnodes.len() as f64,
+        );
+        let answers = Mutex::new(vec![Answer::Pending; bootnodes.len()]);
         registry.gauge(
             "shade_tree_heartbeat_last_success_timestamp_seconds",
             &[],
@@ -401,7 +417,26 @@ impl Heartbeat {
             operator,
             registry,
             drain,
+            answers,
         })
+    }
+
+    /// Update the Elders' latest answers and publish the accepted and pending counts, so a
+    /// slow Elder does not hold the others' answers out of `status`.
+    fn record_answers(&self, update: impl FnOnce(&mut [Answer])) {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        update(&mut answers);
+        let count = |want: Answer| answers.iter().filter(|a| **a == want).count() as f64;
+        self.registry.gauge(
+            "shade_tree_heartbeat_elders_accepted",
+            &[],
+            count(Answer::Accepted),
+        );
+        self.registry.gauge(
+            "shade_tree_heartbeat_elders_pending",
+            &[],
+            count(Answer::Pending),
+        );
     }
 
     pub(crate) fn bootnodes(&self) -> usize {
@@ -470,7 +505,7 @@ impl Heartbeat {
                 if healthy { 1.0 } else { 0.0 },
             );
             if !healthy {
-                registry.gauge("shade_tree_heartbeat_elders_accepted", &[], 0.0);
+                self.record_answers(|answers| answers.fill(Answer::NotAccepted));
                 registry.counter(
                     "shade_tree_heartbeat_attempts_total",
                     &[("outcome", "egress-unhealthy")],
@@ -486,23 +521,34 @@ impl Heartbeat {
         let caps = build_caps(&self.settings.caps, self.drain.is_set());
         // one announce per elder tree, in parallel, each classified and logged on its own
         let mut announces = tokio::task::JoinSet::new();
-        for elder in &self.settings.bootnodes {
+        for (index, elder) in self.settings.bootnodes.iter().enumerate() {
             let this = Arc::clone(self);
             let elder = elder.clone();
             let caps = caps.clone();
             announces.spawn(async move {
                 let outcome = this.announce(&elder, caps.as_ref()).await;
                 this.log_outcome(&elder, &outcome);
-                outcome
+                let answer = if matches!(outcome, Outcome::Accepted { .. }) {
+                    Answer::Accepted
+                } else {
+                    Answer::NotAccepted
+                };
+                // published as it arrives, not after every Elder has answered
+                this.record_answers(|answers| answers[index] = answer);
+                answer
             });
         }
-        let mut accepted = 0;
+        let mut answers = Vec::new();
         while let Some(joined) = announces.join_next().await {
-            if matches!(joined, Ok(Outcome::Accepted { .. })) {
-                accepted += 1;
-            }
+            answers.push(joined.unwrap_or(Answer::NotAccepted));
         }
-        registry.gauge("shade_tree_heartbeat_elders_accepted", &[], accepted as f64);
+        // cycles run one at a time, so an Elder still pending here had a task that panicked
+        self.record_answers(|answers| {
+            for answer in answers.iter_mut().filter(|a| **a == Answer::Pending) {
+                *answer = Answer::NotAccepted;
+            }
+        });
+        let accepted = answers.iter().filter(|a| **a == Answer::Accepted).count();
         let total = self.settings.bootnodes.len();
         if accepted == 0 {
             return Beat::Failed;

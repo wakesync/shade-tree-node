@@ -125,7 +125,7 @@ pub(crate) fn heartbeat_listing(metrics: &str) -> Option<BTreeMap<&'static str, 
     let accepted = read("shade_tree_heartbeat_elders_accepted")?;
     let total = read("shade_tree_heartbeat_elders_total")?;
     let last = read("shade_tree_heartbeat_last_success_timestamp_seconds").filter(|v| *v > 0.0);
-    Some(BTreeMap::from([
+    let mut listing = BTreeMap::from([
         ("eldersAccepted", json!(accepted)),
         ("eldersTotal", json!(total)),
         (
@@ -134,7 +134,30 @@ pub(crate) fn heartbeat_listing(metrics: &str) -> Option<BTreeMap<&'static str, 
                 Value::String(clock::iso((secs * 1000.0) as u64))
             }),
         ),
-    ]))
+    ]);
+    // absent on a heartbeat older than issue 428, so the listing keeps its old shape there
+    if let Some(pending) = read("shade_tree_heartbeat_elders_pending") {
+        listing.insert("eldersPending", json!(pending));
+    }
+    Some(listing)
+}
+
+/// The line `status` prints under the listing, if any: Elders still answering, or none accepted.
+pub(crate) fn listing_notice(listing: &BTreeMap<&'static str, Value>) -> Option<String> {
+    let number = |key: &str| listing.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    let (accepted, pending, total) = (
+        number("eldersAccepted"),
+        number("eldersPending"),
+        number("eldersTotal"),
+    );
+    if pending > 0.0 {
+        return Some(format!(
+            "{accepted} of {total} Elder Trees accepted, {pending} pending (the first announce is still in progress)"
+        ));
+    }
+    (accepted == 0.0).then(|| format!(
+        "no Elder Tree lists this node yet (0 of {total} accepted the last announce); `docker logs` shows each Elder's answer on the `heartbeat rejected` lines"
+    ))
 }
 
 #[cfg(test)]
@@ -150,6 +173,33 @@ mod tests {
         let listing = heartbeat_listing("shade_tree_heartbeat_elders_accepted 2\nshade_tree_heartbeat_elders_total 2\nshade_tree_heartbeat_last_success_timestamp_seconds 1791191700.779\n").unwrap();
         assert_eq!(listing["lastAcceptedAt"], "2026-10-05T09:15:00.779Z");
         assert!(heartbeat_listing("nothing here").is_none());
+    }
+
+    #[test]
+    fn status_shows_elders_still_answering_as_pending_not_refused() {
+        let listing = heartbeat_listing("shade_tree_heartbeat_elders_accepted 1\nshade_tree_heartbeat_elders_pending 1\nshade_tree_heartbeat_elders_total 2\nshade_tree_heartbeat_last_success_timestamp_seconds 1791191700\n").unwrap();
+        assert_eq!(listing["eldersPending"], 1.0);
+        assert_eq!(
+            listing_notice(&listing).as_deref(),
+            Some(
+                "1 of 2 Elder Trees accepted, 1 pending (the first announce is still in progress)"
+            )
+        );
+        let listing = heartbeat_listing("shade_tree_heartbeat_elders_accepted 0\nshade_tree_heartbeat_elders_pending 0\nshade_tree_heartbeat_elders_total 2\n").unwrap();
+        assert!(listing_notice(&listing)
+            .unwrap()
+            .starts_with("no Elder Tree lists this node yet (0 of 2 accepted"));
+        let listing = heartbeat_listing("shade_tree_heartbeat_elders_accepted 2\nshade_tree_heartbeat_elders_pending 0\nshade_tree_heartbeat_elders_total 2\n").unwrap();
+        assert_eq!(listing_notice(&listing), None);
+        // a heartbeat from before the pending gauge: same listing shape, same line as before
+        let old = heartbeat_listing(
+            "shade_tree_heartbeat_elders_accepted 0\nshade_tree_heartbeat_elders_total 2\n",
+        )
+        .unwrap();
+        assert!(!old.contains_key("eldersPending"));
+        assert!(listing_notice(&old)
+            .unwrap()
+            .starts_with("no Elder Tree lists this node yet"));
     }
 
     #[test]

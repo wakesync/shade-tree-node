@@ -261,7 +261,9 @@ fn evaluate(rule: Rule, ctx: &mut Context<'_>) -> Option<String> {
             }
             let total = first(&values("shade_tree_heartbeat_elders_total")).unwrap_or(0.0);
             let accepted = first(&values("shade_tree_heartbeat_elders_accepted")).unwrap_or(0.0);
-            (total > 1.0 && accepted > 0.0 && accepted < total)
+            // an Elder that has not answered its first announce yet is not a refusal (issue 428)
+            let pending = first(&values("shade_tree_heartbeat_elders_pending")).unwrap_or(0.0);
+            (total > 1.0 && accepted > 0.0 && accepted + pending < total)
                 .then(|| format!("{accepted} of {total} Elder Trees accept this node's heartbeat"))
         }
         Rule::HeartbeatDraining => {
@@ -536,6 +538,13 @@ mod tests {
             .unwrap(),
             "1 of 2 Elder Trees accept this node's heartbeat"
         );
+        registry.gauge("shade_tree_heartbeat_elders_pending", &[], 1.0);
+        assert!(evaluate(
+            Rule::ElderPartial,
+            &mut ctx(&registry, &drain, 0, &mut windows)
+        )
+        .is_none());
+        registry.gauge("shade_tree_heartbeat_elders_pending", &[], 0.0);
         registry.gauge(
             "shade_tree_gateway_root_source_degraded",
             &[("source", "staked")],

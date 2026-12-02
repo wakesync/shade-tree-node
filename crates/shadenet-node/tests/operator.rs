@@ -286,8 +286,9 @@ struct Seen {
 }
 
 /// A fake Tor SOCKS port fronting two fake Elder Trees: the first accepts every announce, the
-/// second refuses `not-staked`. Every announce is verified exactly as a real Elder would.
-fn fake_tor(accepting: &str, refusing: &str) -> (u16, Arc<Mutex<Seen>>) {
+/// second refuses `not-staked` after `refusal_delay`. Every announce is verified exactly as a
+/// real Elder would.
+fn fake_tor(accepting: &str, refusing: &str, refusal_delay: Duration) -> (u16, Arc<Mutex<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Seen {
@@ -384,13 +385,16 @@ fn fake_tor(accepting: &str, refusing: &str) -> (u16, Arc<Mutex<Seen>>) {
             let mut tagged = announce.clone();
             tagged["_elder"] = Value::String(destination.clone());
             seen.announces.push(tagged);
-            let reply = if destination == accepting {
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 36\r\nconnection: close\r\n\r\n{\"ok\":true,\"staked\":false,\"ttl\":900}".to_string()
+            if destination == accepting {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 36\r\nconnection: close\r\n\r\n{\"ok\":true,\"staked\":false,\"ttl\":900}");
             } else {
                 assert_eq!(destination, refusing);
-                "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 32\r\nconnection: close\r\n\r\n{\"ok\":false,\"err\":\"not-staked\"}".to_string()
-            };
-            let _ = stream.write_all(reply.as_bytes());
+                // answered from its own thread, so the slow Elder never holds the other's reply
+                std::thread::spawn(move || {
+                    std::thread::sleep(refusal_delay);
+                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 32\r\nconnection: close\r\n\r\n{\"ok\":false,\"err\":\"not-staked\"}");
+                });
+            }
         }
     });
     (port, seen)
@@ -413,7 +417,7 @@ fn the_heartbeat_announces_to_every_elder_with_signed_caps_and_retires_on_signal
     .unwrap();
     let elder_a = pubkey_to_onion(&ed25519_public_key(&[0xa_u8; 32]));
     let elder_b = pubkey_to_onion(&ed25519_public_key(&[0xb_u8; 32]));
-    let (socks_port, seen) = fake_tor(&elder_a, &elder_b);
+    let (socks_port, seen) = fake_tor(&elder_a, &elder_b, Duration::from_secs(3));
     let metrics_port = free_port();
     let node = Node::spawn(&[
         ("SHADE_TREE_METRICS_PORT", &metrics_port.to_string()),
@@ -434,7 +438,21 @@ fn the_heartbeat_announces_to_every_elder_with_signed_caps_and_retires_on_signal
         "{}",
         node.log.lock().unwrap()
     );
-    assert!(node.wait_for_log("heartbeat rejected", Duration::from_secs(30)));
+    // issue 428: while the second Elder is still answering, the first one's acceptance shows
+    let text = metrics(metrics_port);
+    assert!(
+        !node.log.lock().unwrap().contains("heartbeat rejected"),
+        "the slow Elder answered before the mid-cycle read"
+    );
+    assert!(
+        text.contains("shade_tree_heartbeat_elders_accepted 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shade_tree_heartbeat_elders_pending 1\n"),
+        "{text}"
+    );
+    assert!(node.wait_for_log("announced to 1 of 2 Elder Trees", Duration::from_secs(30)));
     let log = node.log.lock().unwrap().clone();
     assert!(log.contains("not-staked"), "{log}");
     assert!(log.contains("announced to 1 of 2 Elder Trees"), "{log}");
@@ -445,6 +463,10 @@ fn the_heartbeat_announces_to_every_elder_with_signed_caps_and_retires_on_signal
     );
     assert!(
         text.contains("shade_tree_heartbeat_elders_accepted 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shade_tree_heartbeat_elders_pending 0\n"),
         "{text}"
     );
     assert!(
