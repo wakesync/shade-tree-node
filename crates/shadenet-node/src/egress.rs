@@ -70,8 +70,8 @@ impl Pattern {
     }
 }
 
-/// A hosts-format or domain-list file on the deny side (`SHADE_TREE_EGRESS_DENY_FILE`): one
-/// host per line as `0.0.0.0 host`, `127.0.0.1 host`, `:: host` or `host`, `#` comments. A listed
+/// A hosts-format or domain-list file on the deny side (`SHADE_TREE_EGRESS_DENY_FILE`): an
+/// address followed by hostnames, or one host per line, with `#` comments. Every listed
 /// host is refused on every port, and so are its subdomains. Single-label names (the `localhost`
 /// lines of a hosts file) are skipped: they are never public destinations.
 pub(crate) struct Blocklist {
@@ -89,26 +89,28 @@ fn parse_blocklist(text: &str) -> HashSet<String> {
         let Some(first) = fields.next() else {
             continue;
         };
-        let name = match fields.next() {
-            Some(second) if first.parse::<IpAddr>().is_ok() => second,
-            _ => first,
+        let (name, aliases) = match fields.next() {
+            Some(second) if first.parse::<IpAddr>().is_ok() => (second, Some(fields)),
+            _ => (first, None),
         };
-        let name = name.rsplit_once(':').map_or(name, |(host, port)| {
-            if parse_port(port).is_some() {
-                host
-            } else {
-                name
+        for name in std::iter::once(name).chain(aliases.into_iter().flatten()) {
+            let name = name.rsplit_once(':').map_or(name, |(host, port)| {
+                if parse_port(port).is_some() {
+                    host
+                } else {
+                    name
+                }
+            });
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            let plausible = name.contains('.')
+                && !name.starts_with('.')
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if plausible {
+                hosts.insert(name);
             }
-        });
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
-        let plausible = name.contains('.')
-            && !name.starts_with('.')
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-        if plausible {
-            hosts.insert(name);
         }
     }
     hosts
@@ -503,6 +505,50 @@ mod tests {
         assert_eq!(check(&policy, "host:80"), Err(REASON_BAD_TARGET_POLICY));
         let empty = Policy::parse("", "");
         assert_eq!(check(&empty, "host:443"), Err(REASON_BAD_TARGET_POLICY));
+    }
+
+    #[test]
+    fn a_hosts_blocklist_denies_every_alias_and_its_subdomains() {
+        let file = std::env::temp_dir().join(format!(
+            "shadenet-blocklist-aliases-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(
+            &file,
+            "0.0.0.0 primary.example Alias.Example. bad..example extra.example # comment.example\n\
+             127.0.0.1 localhost loopback.example\n\
+             :: ipv6.example other.example\n\
+             bare.example ignored.example\n\
+             8.8.8.8\n",
+        )
+        .unwrap();
+        let policy = Policy::parse("*:*", "")
+            .with_blocklist(file.clone())
+            .unwrap();
+        std::fs::remove_file(file).unwrap();
+
+        for host in [
+            "primary.example",
+            "alias.example",
+            "extra.example",
+            "loopback.example",
+            "ipv6.example",
+            "other.example",
+            "bare.example",
+        ] {
+            for target in [format!("{host}:443"), format!("sub.{host}:8443")] {
+                assert_eq!(
+                    check(&policy, &target),
+                    Err(REASON_BAD_TARGET_POLICY),
+                    "{target} must be blocked"
+                );
+            }
+        }
+        assert_eq!(check(&policy, "8.8.8.8:443"), Err(REASON_BAD_TARGET_POLICY));
+        assert_eq!(policy.blocklist_hosts(), Some(8));
+        for host in ["comment.example", "ignored.example", "notalias.example"] {
+            assert!(check(&policy, &format!("{host}:443")).is_ok(), "{host}");
+        }
     }
 
     #[test]
