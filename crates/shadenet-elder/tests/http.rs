@@ -354,8 +354,11 @@ fn the_delta_ships_what_changed_since_the_clients_etag() {
 
 #[test]
 fn a_throttled_announce_is_429_with_retry_after() {
+    // The bucket refills on the whole-second clock. At 1/s a wall-clock second boundary between
+    // the two announces (likely on a loaded machine) refilled the token and the second one got
+    // 200. One token per 1000 s keeps the bucket empty for the whole test however slow it runs.
     let elder = Elder::spawn(&[
-        ("SHADE_TREE_BOOTNODE_ANNOUNCE_RATE", "1"),
+        ("SHADE_TREE_BOOTNODE_ANNOUNCE_RATE", "0.001"),
         ("SHADE_TREE_BOOTNODE_ANNOUNCE_BURST", "1"),
     ]);
     let (a, b) = (Node::new(5), Node::new(6));
@@ -363,10 +366,14 @@ fn a_throttled_announce_is_429_with_retry_after() {
     let throttled = elder.post("/announce", &b.announce(100, "r2"));
     assert_eq!(throttled.status, 429);
     assert_eq!(throttled.json()["err"], "global-rate-limited");
-    assert!(throttled
+    // Retry-After is the wait for one token at the configured rate: about 1000 s here.
+    let retry_after = throttled
         .header("retry-after")
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|s| s >= 1));
+        .and_then(|v| v.parse::<u64>().ok());
+    assert!(
+        retry_after.is_some_and(|s| (900..=1000).contains(&s)),
+        "retry-after {retry_after:?}"
+    );
 }
 
 #[test]
