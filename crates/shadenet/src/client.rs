@@ -3499,6 +3499,217 @@ mod tests {
         assert_eq!(rig.proofs().len(), 1);
     }
 
+    // ---- #441: bounded opaque username routing above isolated contexts ----
+
+    #[tokio::test]
+    async fn registry_routes_exact_keys_to_distinct_books_and_circuits() {
+        let rig = Rig::with_limit("registry-routing", None, Duration::ZERO, || EPOCH * 60, 8);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 8, Duration::from_secs(60)).unwrap();
+        let a = registry.acquire(b"conversation-a").unwrap();
+        let a_again = registry.acquire(b"conversation-a").unwrap();
+        let b = registry.acquire(b"conversation-b").unwrap();
+        let (ta, tb, td) = tokio::join!(
+            a.connect(TARGET),
+            b.connect(TARGET),
+            rig.client.connect(TARGET)
+        );
+        let (ta, tb, td) = (ta.unwrap(), tb.unwrap(), td.unwrap());
+        assert_eq!(a_again.connect(TARGET).await.unwrap().session, ta.session);
+        assert_ne!(ta.session, tb.session);
+        assert_ne!(ta.session, td.session);
+        assert_ne!(tb.session, td.session);
+        assert_eq!(rig.proofs().len(), 3);
+        let dials = rig.dials.lock().unwrap();
+        let mut groups = Vec::new();
+        for digest in [&ta.session, &tb.session, &td.session] {
+            let matching: Vec<_> = dials
+                .iter()
+                .filter(|(_, book)| Some(book) == digest.as_ref())
+                .map(|(group, _)| *group)
+                .collect();
+            assert!(matches!(matching[0], Group::Book(_)));
+            assert!(matching.iter().all(|g| *g == matching[0]));
+            assert!(
+                !groups.contains(&matching[0]),
+                "keys cannot share Tor isolation"
+            );
+            groups.push(matching[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_concurrent_first_use_reuses_one_context() {
+        let rig = Rig::with_limit("registry-race", None, Duration::ZERO, || EPOCH * 60, 8);
+        let registry = Arc::new(
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap(),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    registry.acquire(b"same-key").unwrap()
+                })
+            })
+            .collect();
+        let leases: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut digest = None;
+        // A book has six tickets; four concurrent requests fit without rotation.
+        let (a, b, c, d) = tokio::join!(
+            leases[0].connect(TARGET),
+            leases[1].connect(TARGET),
+            leases[2].connect(TARGET),
+            leases[3].connect(TARGET)
+        );
+        for tunnel in [a, b, c, d] {
+            let session = tunnel.unwrap().session;
+            if let Some(expected) = &digest {
+                assert_eq!(&session, expected);
+            }
+            digest = Some(session);
+        }
+        assert_eq!(rig.proofs().len(), 1);
+        assert_eq!(leases[7].session_books().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_capacity_and_invalid_keys_fail_closed_without_spending() {
+        let rig = Rig::new("registry-capacity", None, Duration::ZERO, || EPOCH * 60);
+        assert!(crate::Conversations::new(rig.client.clone(), 0, Duration::from_secs(1)).is_err());
+        assert!(crate::Conversations::new(rig.client.clone(), 1, Duration::ZERO).is_err());
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap();
+        for key in [vec![], vec![0; 256]] {
+            assert_eq!(
+                registry.acquire(&key).err(),
+                Some(crate::ConversationError::InvalidKey)
+            );
+        }
+        let a = registry.acquire(&[255; 255]).unwrap();
+        assert_eq!(
+            registry.acquire(b"another").err(),
+            Some(crate::ConversationError::Full)
+        );
+        drop(a);
+        // Not expired: do not evict even an unheld context to make room.
+        assert_eq!(
+            registry.acquire(b"another").err(),
+            Some(crate::ConversationError::Full)
+        );
+        assert!(registry.acquire(&[255; 255]).is_ok());
+        assert!(rig.proofs().is_empty());
+        assert!(rig.dials.lock().unwrap().is_empty());
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registry_idle_expiry_waits_for_last_lease_and_rotates_book() {
+        let rig = Rig::with_limit("registry-expiry", None, Duration::ZERO, || EPOCH * 60, 8);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap();
+        let a = registry.acquire(b"a").unwrap();
+        let clone = a.clone();
+        let first = a.connect(TARGET).await.unwrap().session;
+        drop(a);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(registry.prune_idle(), 0, "held clone pins the context");
+        assert_eq!(
+            registry.acquire(b"b").err(),
+            Some(crate::ConversationError::Full)
+        );
+        assert_eq!(clone.connect(TARGET).await.unwrap().session, first);
+        drop(clone);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(
+            registry.prune_idle(),
+            0,
+            "idle time starts at release, not acquisition"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(registry.prune_idle(), 1);
+        let replacement = registry.acquire(b"a").unwrap();
+        assert_ne!(replacement.connect(TARGET).await.unwrap().session, first);
+        assert_eq!(rig.proofs().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registry_acquisition_prunes_expired_keys_without_reusing_their_books() {
+        let rig = Rig::with_limit("registry-lazy", None, Duration::ZERO, || EPOCH * 60, 8);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap();
+        let a = registry.acquire(b"a").unwrap();
+        let first = a.connect(TARGET).await.unwrap().session;
+        drop(a);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let b = registry.acquire(b"b").unwrap();
+        assert_ne!(b.connect(TARGET).await.unwrap().session, first);
+        assert_eq!(
+            registry.acquire(b"a").err(),
+            Some(crate::ConversationError::Full)
+        );
+        assert_eq!(rig.proofs().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn registry_keys_are_opaque_and_registries_have_separate_namespaces() {
+        let rig = Rig::with_limit("registry-opaque", None, Duration::ZERO, || EPOCH * 60, 8);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 5, Duration::from_secs(60)).unwrap();
+        let mut sessions = Vec::new();
+        for key in [b"a".as_slice(), b"A", b"a ", b"a\0", &[255]] {
+            let context = registry.acquire(key).unwrap();
+            let session = context.connect(TARGET).await.unwrap().session;
+            assert!(!sessions.contains(&session));
+            sessions.push(session);
+        }
+        let other =
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap();
+        let context = other.acquire(b"a").unwrap();
+        assert!(!sessions.contains(&context.connect(TARGET).await.unwrap().session));
+        assert_eq!(rig.proofs().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn registry_contexts_share_budget_and_cannot_borrow_tickets() {
+        let rig = Rig::new("registry-budget", None, Duration::ZERO, || EPOCH * 60);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 2, Duration::from_secs(60)).unwrap();
+        let a = registry.acquire(b"a").unwrap();
+        let b = registry.acquire(b"b").unwrap();
+        a.connect(TARGET).await.unwrap();
+        assert!(b.session_books().is_empty());
+        assert_eq!(
+            b.connect(TARGET)
+                .await
+                .err()
+                .expect("budget exhausted")
+                .code(),
+            "budget_exhausted"
+        );
+        a.connect(TARGET).await.unwrap();
+        assert_eq!(rig.proofs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_drop_releases_registry_ownership_but_keeps_live_lease() {
+        let rig = Rig::with_limit("registry-drop", None, Duration::ZERO, || EPOCH * 60, 8);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap();
+        let a = registry.acquire(b"a").unwrap();
+        assert!(a.preopen_book().await.unwrap().is_some());
+        let first = a.connect(TARGET).await.unwrap().session;
+        drop(registry);
+        assert_eq!(a.connect(TARGET).await.unwrap().session, first);
+        let registry =
+            crate::Conversations::new(rig.client.clone(), 1, Duration::from_secs(60)).unwrap();
+        let replacement = registry.acquire(b"a").unwrap();
+        assert_ne!(replacement.connect(TARGET).await.unwrap().session, first);
+        assert_eq!(rig.proofs().len(), 2);
+    }
+
     // ---- #441 Track A: separate conversations on one budget/prover/transport ----
 
     #[tokio::test]

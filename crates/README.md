@@ -93,13 +93,43 @@ multiply the member's proof allowance.
 With session tickets off, each connection already has a fresh Tor isolation group;
 `circuit_per_tunnel` also continues to apply inside an isolated handle.
 
-The caller authenticates its users, maps their isolation keys to handles, caps the number
-of retained handles, and drops idle ones. No key string enters the SDK or the wire.
-Dropping the last clone discards its unused ticket secrets; existing streams are not
-closed. A new handle starts fresh. Expired books are pruned on the next spend, as in the
-default pool; there is no background context registry or automatic idle eviction.
+For frontends that receive an RFC 1929 username, `Conversations` provides a bounded,
+atomic key-to-handle registry above `IsolatedClient`:
 
-This is the Rust SDK prerequisite for the SOCKS username isolation in #369 M1 and #441
+```rust
+use shadenet::Conversations;
+use std::time::Duration;
+
+// One registry per authenticated principal. Choose bounds for that principal's workload.
+let conversations = Conversations::new(client.clone(), 64, Duration::from_secs(60))?;
+// Authenticate the local caller BEFORE this step. This key is NOT a password.
+let conversation = conversations.acquire(b"opaque-conversation-username")?;
+let tunnel = conversation.connect("example.com:443").await?;
+// Keep `conversation` alive until the tunnel's relay finishes, then drop it.
+```
+
+Equal keys reuse books; different keys (and different registries) never share them.
+Keys are exact 1..=255 byte strings, including non-UTF-8; no trimming, case-folding or
+normalization merges usernames. Only randomly salted key digests are retained, and no
+key is logged or sent over the wire. Keys must not cross authenticated principals: a
+caller who selects another conversation's key selects its books. Do not use this as an
+authentication mechanism. A frontend must authenticate before calling `acquire`.
+
+Acquiring a handle performs no network I/O and spends no ticket or proof. Invalid keys
+return `ConversationError::InvalidKey`; a full registry returns `ConversationError::Full`,
+never the default pool and never another key's books. Even unheld entries are retained
+until expiry, so saturation cannot force premature book rotation. Held leases and their
+clones cannot be evicted. Idle expiry starts at the last lease drop, and is processed on
+acquisition or explicit `prune_idle()` calls, not by a background timer. An idle registry
+therefore retains expired entries until pruned or dropped; its capacity remains bounded.
+Keep the lease for the entire tunnel lifetime, not just setup. After expiry the same key
+gets a fresh context. Dropping the registry does not invalidate outstanding leases.
+
+Callers may still manage `IsolatedClient` handles directly. Dropping their last clone
+(or pruning an unheld registry entry) discards unused ticket secrets; existing streams
+are not closed. Expired books within a context are pruned on the next spend as before.
+
+These are Rust SDK prerequisites for the SOCKS username isolation in #369 M1 and #441
 Z1, not completion of those milestones. The proxy does not yet accept isolation keys;
 SOCKS5, background-connection classification, distinct-node preference, an unbound
 preopened pool and zero-byte CONNECT accounting remain separate work. Frontend integration

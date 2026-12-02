@@ -4,6 +4,17 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Rust SDK: bounded conversation-key registry (#441 Track A)
+
+- `Conversations` atomically maps exact RFC 1929 username bytes to isolated SDK contexts.
+  Equal keys reuse books; different keys retain distinct books and Tor isolation groups
+  while sharing the member's proof budget. Keys are retained only as salted digests.
+- Capacity is bounded and fails closed, never falling back to a shared context. Held
+  conversation leases cannot be evicted; idle entries expire lazily after their last
+  lease is dropped. Acquisition itself spends nothing.
+- This is a frontend building block, not a SOCKS listener or authentication. Use one
+  registry per authenticated principal and retain the lease throughout each relay.
+
 ### Rust SDK: conversation-scoped session books (#441 Track A)
 
 - `Arc<Client>::isolated()` creates a conversation handle whose book and Tor isolation

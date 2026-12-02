@@ -52,6 +52,8 @@ pub mod slot;
 #[cfg(feature = "live")]
 pub mod client;
 #[cfg(feature = "live")]
+pub mod conversations;
+#[cfg(feature = "live")]
 pub mod doctor;
 #[cfg(feature = "live")]
 pub mod fetch;
@@ -76,6 +78,8 @@ pub use scheduler::{Budget, Plan};
 pub use client::{
     CanopyStatus, Client, IsolatedClient, Metrics, NodeStatus, Problem, QueueStatus, Status, Tunnel,
 };
+#[cfg(feature = "live")]
+pub use conversations::{Conversation, ConversationError, Conversations};
 #[cfg(feature = "live")]
 pub use fetch::{Block, FetchRequest, FetchResponse};
 #[cfg(feature = "live")]
