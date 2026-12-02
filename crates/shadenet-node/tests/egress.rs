@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -37,7 +37,6 @@ fn artifact_id() -> String {
 
 struct Proof {
     built: BuiltEnvelope,
-    epoch: u64,
 }
 
 fn prove(target: &str, nonce: &str, message_id: u64, epoch: u64) -> Proof {
@@ -55,7 +54,7 @@ fn prove(target: &str, nonce: &str, message_id: u64, epoch: u64) -> Proof {
         circuits_dir: None,
     })
     .expect("prove");
-    Proof { built, epoch }
+    Proof { built }
 }
 
 fn envelope(proof: &Proof) -> Value {
@@ -220,57 +219,124 @@ fn read_all(mut stream: BufReader<TcpStream>) -> Vec<u8> {
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
-static FIRST: OnceLock<Proof> = OnceLock::new();
-static SECOND_SHARE: OnceLock<Proof> = OnceLock::new();
-static OTHER_SLOT: OnceLock<Proof> = OnceLock::new();
+static PROOFS: ProofCache = ProofCache::new();
 
 fn sink() -> &'static Sink {
     SINK.get_or_init(Sink::echo)
 }
 
-/// Slot 0 of this epoch.
-fn first() -> &'static Proof {
-    FIRST.get_or_init(|| {
-        prove(
-            &sink().target(),
-            "00112233445566778899aabbccddeeff",
-            0,
-            epoch_now(),
-        )
-    })
+/// The proofs the tests share, all for one epoch. Proving is the slow part of these tests, so
+/// one set is reused, but only within the epoch it was made for: the node accepts the current
+/// epoch and the one before, and a set reused from an earlier epoch can age out while a slow
+/// run (a loaded machine, many test binaries at once) is still using it, which the node refuses
+/// as `gate:stale-external-nullifier`. A set taken in its own epoch stays valid for at least
+/// one full epoch.
+struct Proofs {
+    epoch: u64,
+    first: OnceLock<Proof>,
+    second_share: OnceLock<Proof>,
+    other_slot: OnceLock<Proof>,
 }
 
-/// Slot 0 again with another nonce: a second share on the same nullifier.
-fn second_share() -> &'static Proof {
-    SECOND_SHARE.get_or_init(|| {
-        prove(
-            &sink().target(),
-            "ffeeddccbbaa99887766554433221100",
-            0,
-            first().epoch,
-        )
-    })
+impl Proofs {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            first: OnceLock::new(),
+            second_share: OnceLock::new(),
+            other_slot: OnceLock::new(),
+        }
+    }
+
+    /// Slot 0 of this epoch.
+    fn first(&self) -> &Proof {
+        self.first.get_or_init(|| {
+            prove(
+                &sink().target(),
+                "00112233445566778899aabbccddeeff",
+                0,
+                self.epoch,
+            )
+        })
+    }
+
+    /// Slot 0 again with another nonce: a second share on the same nullifier.
+    fn second_share(&self) -> &Proof {
+        self.second_share.get_or_init(|| {
+            prove(
+                &sink().target(),
+                "ffeeddccbbaa99887766554433221100",
+                0,
+                self.epoch,
+            )
+        })
+    }
+
+    /// Slot 1 of the same epoch.
+    fn other_slot(&self) -> &Proof {
+        self.other_slot.get_or_init(|| {
+            prove(
+                &sink().target(),
+                "0123456789abcdef0123456789abcdef",
+                1,
+                self.epoch,
+            )
+        })
+    }
 }
 
-/// Slot 1 of the same epoch.
-fn other_slot() -> &'static Proof {
-    OTHER_SLOT.get_or_init(|| {
-        prove(
-            &sink().target(),
-            "0123456789abcdef0123456789abcdef",
-            1,
-            first().epoch,
-        )
-    })
+struct ProofCache(Mutex<Option<Arc<Proofs>>>);
+
+impl ProofCache {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// The set for epoch `now`: the cached one if it was made for `now`, else a new one.
+    fn at(&self, now: u64) -> Arc<Proofs> {
+        let mut cached = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match cached.as_ref() {
+            Some(proofs) if proofs.epoch == now => Arc::clone(proofs),
+            _ => {
+                let proofs = Arc::new(Proofs::new(now));
+                *cached = Some(Arc::clone(&proofs));
+                proofs
+            }
+        }
+    }
+}
+
+/// The shared set for the current epoch. A test takes it once and uses only it, so every proof
+/// it sends is from one epoch.
+fn proofs() -> Arc<Proofs> {
+    PROOFS.at(epoch_now())
+}
+
+#[test]
+fn a_proof_set_is_reused_only_in_the_epoch_it_was_made_for() {
+    let cache = ProofCache::new();
+    let set = cache.at(100);
+    assert_eq!(set.epoch, 100);
+    assert!(
+        Arc::ptr_eq(&set, &cache.at(100)),
+        "the same epoch reuses the set"
+    );
+    let next = cache.at(101);
+    assert_eq!(next.epoch, 101, "a new epoch gets a set made for it");
+    assert!(!Arc::ptr_eq(&set, &next));
 }
 
 #[test]
 fn an_admitted_member_is_relayed_and_may_retry_the_same_envelope() {
+    let proofs = proofs();
     let node = Node::spawn(sink(), &[]);
-    let (ack, stream) = node.open(&envelope(first()), b"ping");
+    let (ack, stream) = node.open(&envelope(proofs.first()), b"ping");
     assert_eq!(ack, "{\"ok\":true}\n");
     assert_eq!(read_all(stream), b"ok:ping");
-    let (ack, stream) = node.open(&envelope(first()), b"again");
+    let (ack, stream) = node.open(&envelope(proofs.first()), b"again");
     assert_eq!(
         ack, "{\"ok\":true}\n",
         "an exact replay inside the window is honoured"
@@ -280,15 +346,16 @@ fn an_admitted_member_is_relayed_and_may_retry_the_same_envelope() {
 
 #[test]
 fn tampered_envelopes_are_refused_with_the_precise_reason() {
+    let proofs = proofs();
     let node = Node::spawn(sink(), &[]);
-    let good = envelope(other_slot());
+    let good = envelope(proofs.other_slot());
 
     let mut stale = good.clone();
     let old = prove(
         &sink().target(),
         "0123456789abcdef0123456789abcdef",
         1,
-        first().epoch - 2,
+        proofs.epoch - 2,
     );
     stale["proof"] = envelope(&old)["proof"].clone();
     stale["nonce"] = json!(old.built.nonce);
@@ -363,27 +430,29 @@ fn tampered_envelopes_are_refused_with_the_precise_reason() {
 
 #[test]
 fn a_second_share_on_one_nullifier_is_an_over_spend() {
+    let proofs = proofs();
     let node = Node::spawn(sink(), &[]);
-    let (ack, _stream) = node.open(&envelope(first()), b"x");
+    let (ack, _stream) = node.open(&envelope(proofs.first()), b"x");
     assert_eq!(ack, "{\"ok\":true}\n");
     assert_eq!(
-        node.refusal(&envelope(second_share())),
+        node.refusal(&envelope(proofs.second_share())),
         "{\"ok\":false,\"err\":\"over-spend-slashed\"}\n"
     );
     assert_eq!(
-        node.refusal(&envelope(first())),
+        node.refusal(&envelope(proofs.first())),
         "{\"ok\":false,\"err\":\"rate-slashed\"}\n"
     );
 }
 
 #[test]
 fn the_spent_set_survives_a_restart() {
+    let proofs = proofs();
     let dir = std::env::temp_dir().join(format!("shadenet-node-spent-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let state = dir.join("spent-set.json");
     let env = [("SHADE_TREE_SPENT_STATE_FILE", state.to_str().unwrap())];
     let node = Node::spawn(sink(), &env);
-    let (ack, stream) = node.open(&envelope(first()), b"x");
+    let (ack, stream) = node.open(&envelope(proofs.first()), b"x");
     assert_eq!(ack, "{\"ok\":true}\n");
     assert_eq!(read_all(stream), b"ok:x");
     assert_eq!(node.terminate(), 0);
@@ -391,7 +460,7 @@ fn the_spent_set_survives_a_restart() {
 
     let node = Node::spawn(sink(), &env);
     assert_eq!(
-        node.refusal(&envelope(second_share())),
+        node.refusal(&envelope(proofs.second_share())),
         "{\"ok\":false,\"err\":\"over-spend-slashed\"}\n",
         "the first share was remembered across the restart"
     );
@@ -400,8 +469,9 @@ fn the_spent_set_survives_a_restart() {
 
 #[test]
 fn the_payload_allowance_is_shared_by_retries_on_one_slot() {
+    let proofs = proofs();
     let node = Node::spawn(sink(), &[("SHADE_TREE_TUNNEL_MAX_PAYLOAD_BYTES", "8")]);
-    let (ack, stream) = node.open(&envelope(other_slot()), b"ping");
+    let (ack, stream) = node.open(&envelope(proofs.other_slot()), b"ping");
     assert_eq!(ack, "{\"ok\":true}\n");
     assert_eq!(
         read_all(stream),
@@ -409,20 +479,21 @@ fn the_payload_allowance_is_shared_by_retries_on_one_slot() {
         "4 bytes up and 4 of the 7 back: the boundary chunk is delivered, nothing after it"
     );
     assert_eq!(
-        node.refusal(&envelope(other_slot())),
+        node.refusal(&envelope(proofs.other_slot())),
         "{\"ok\":false,\"err\":\"payload-limit\"}\n"
     );
 }
 
 #[test]
 fn one_nullifier_cannot_pin_more_tunnels_than_the_cap() {
+    let proofs = proofs();
     let holder = Sink::hold();
     let node = Node::spawn(&holder, &[("SHADE_TREE_MAX_CONNS_PER_NULLIFIER", "1")]);
     let proof = prove(
         &holder.target(),
         "abababababababababababababababab",
         2,
-        first().epoch,
+        proofs.epoch,
     );
     let (ack, _held) = node.open(&envelope(&proof), b"");
     assert_eq!(ack, "{\"ok\":true}\n");
@@ -434,9 +505,10 @@ fn one_nullifier_cannot_pin_more_tunnels_than_the_cap() {
 
 #[test]
 fn a_private_destination_needs_the_opt_in() {
+    let proofs = proofs();
     let node = Node::spawn(sink(), &[("SHADE_TREE_ALLOW_PRIVATE_TARGETS", "0")]);
     assert_eq!(
-        node.refusal(&envelope(other_slot())),
+        node.refusal(&envelope(proofs.other_slot())),
         "{\"ok\":false,\"err\":\"bad-target-address\"}\n"
     );
 }
