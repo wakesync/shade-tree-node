@@ -294,10 +294,7 @@ impl ProofCache {
 
     /// The set for epoch `now`: the cached one if it was made for `now`, else a new one.
     fn at(&self, now: u64) -> Arc<Proofs> {
-        let mut cached = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cached = self.0.lock().unwrap();
         match cached.as_ref() {
             Some(proofs) if proofs.epoch == now => Arc::clone(proofs),
             _ => {
