@@ -535,20 +535,10 @@ impl Heartbeat {
                 };
                 // published as it arrives, not after every Elder has answered
                 this.record_answers(|answers| answers[index] = answer);
-                answer
+                (index, answer)
             });
         }
-        let mut answers = Vec::new();
-        while let Some(joined) = announces.join_next().await {
-            answers.push(joined.unwrap_or(Answer::NotAccepted));
-        }
-        // cycles run one at a time, so an Elder still pending here had a task that panicked
-        self.record_answers(|answers| {
-            for answer in answers.iter_mut().filter(|a| **a == Answer::Pending) {
-                *answer = Answer::NotAccepted;
-            }
-        });
-        let accepted = answers.iter().filter(|a| **a == Answer::Accepted).count();
+        let accepted = self.settle(announces).await;
         let total = self.settings.bootnodes.len();
         if accepted == 0 {
             return Beat::Failed;
@@ -580,6 +570,31 @@ impl Heartbeat {
             }
         }
         Beat::Accepted
+    }
+
+    /// Wait for every announce of a cycle and return how many Elders accepted it. An Elder
+    /// whose task panicked has no answer this cycle, whatever it answered before.
+    async fn settle(&self, mut announces: tokio::task::JoinSet<(usize, Answer)>) -> usize {
+        let mut answered = vec![false; self.settings.bootnodes.len()];
+        let mut accepted = 0;
+        while let Some(joined) = announces.join_next().await {
+            if let Ok((index, answer)) = joined {
+                answered[index] = true;
+                if answer == Answer::Accepted {
+                    accepted += 1;
+                }
+            }
+        }
+        self.record_answers(|answers| {
+            for (answer, _) in answers
+                .iter_mut()
+                .zip(&answered)
+                .filter(|(_, done)| !**done)
+            {
+                *answer = Answer::NotAccepted;
+            }
+        });
+        accepted
     }
 
     async fn announce(&self, elder: &str, caps: Option<&Caps>) -> Outcome {
@@ -854,6 +869,54 @@ mod tests {
         assert!(resolve_operator(onion, &OperatorAuth::Key("0x12".into()))
             .unwrap_err()
             .contains("not a 32-byte"));
+    }
+
+    #[tokio::test]
+    async fn a_panicked_announce_clears_the_elder_it_accepted_before() {
+        let registry = Arc::new(Registry::new(
+            "test",
+            "0",
+            "test",
+            crate::metrics::DEFINITIONS,
+        ));
+        let heartbeat = Heartbeat::new(
+            Settings {
+                bootnodes: vec!["a.onion".into(), "b.onion".into()],
+                interval: Duration::from_secs(300),
+                weight: 1,
+                socks: Socks {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                },
+                egress_check: None,
+                auth: OperatorAuth::None,
+                caps: CapsInputs::default(),
+                relay_telemetry: None,
+                drain_poll: Duration::from_secs(1),
+            },
+            Arc::new(signer()),
+            Arc::clone(&registry),
+            Arc::new(drain::Flag::new(std::path::PathBuf::from(
+                "/nonexistent-drain",
+            ))),
+        )
+        .unwrap();
+        // both Elders accepted the last cycle
+        heartbeat.record_answers(|answers| answers.fill(Answer::Accepted));
+        // this cycle the first Elder accepts again and the second one's task panics
+        let mut announces = tokio::task::JoinSet::new();
+        announces.spawn(async { (0, Answer::Accepted) });
+        announces.spawn(async { panic!("announce task panicked") });
+        assert_eq!(heartbeat.settle(announces).await, 1);
+        let text = registry.render();
+        assert!(
+            text.contains("shade_tree_heartbeat_elders_accepted 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("shade_tree_heartbeat_elders_pending 0\n"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -223,6 +224,22 @@ fn metrics(port: u16) -> String {
     body
 }
 
+/// Poll /metrics until every line in `want` shows, or fail after 15 s with the last read.
+fn wait_for_metrics(port: u16, want: &[&str]) -> String {
+    let started = Instant::now();
+    loop {
+        let text = metrics(port);
+        if want.iter().all(|line| text.contains(line)) {
+            return text;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{want:?}\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn metrics_readiness_and_the_drain_flag() {
     let metrics_port = free_port();
@@ -286,9 +303,9 @@ struct Seen {
 }
 
 /// A fake Tor SOCKS port fronting two fake Elder Trees: the first accepts every announce, the
-/// second refuses `not-staked` after `refusal_delay`. Every announce is verified exactly as a
+/// second refuses `not-staked` once `release` is set. Every announce is verified exactly as a
 /// real Elder would.
-fn fake_tor(accepting: &str, refusing: &str, refusal_delay: Duration) -> (u16, Arc<Mutex<Seen>>) {
+fn fake_tor(accepting: &str, refusing: &str, release: Arc<AtomicBool>) -> (u16, Arc<Mutex<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Seen {
@@ -389,9 +406,12 @@ fn fake_tor(accepting: &str, refusing: &str, refusal_delay: Duration) -> (u16, A
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 36\r\nconnection: close\r\n\r\n{\"ok\":true,\"staked\":false,\"ttl\":900}");
             } else {
                 assert_eq!(destination, refusing);
-                // answered from its own thread, so the slow Elder never holds the other's reply
+                // answered from its own thread, so the held Elder never holds the other's reply
+                let release = Arc::clone(&release);
                 std::thread::spawn(move || {
-                    std::thread::sleep(refusal_delay);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 32\r\nconnection: close\r\n\r\n{\"ok\":false,\"err\":\"not-staked\"}");
                 });
             }
@@ -417,7 +437,8 @@ fn the_heartbeat_announces_to_every_elder_with_signed_caps_and_retires_on_signal
     .unwrap();
     let elder_a = pubkey_to_onion(&ed25519_public_key(&[0xa_u8; 32]));
     let elder_b = pubkey_to_onion(&ed25519_public_key(&[0xb_u8; 32]));
-    let (socks_port, seen) = fake_tor(&elder_a, &elder_b, Duration::from_secs(3));
+    let release = Arc::new(AtomicBool::new(false));
+    let (socks_port, seen) = fake_tor(&elder_a, &elder_b, Arc::clone(&release));
     let metrics_port = free_port();
     let node = Node::spawn(&[
         ("SHADE_TREE_METRICS_PORT", &metrics_port.to_string()),
@@ -433,30 +454,23 @@ fn the_heartbeat_announces_to_every_elder_with_signed_caps_and_retires_on_signal
         ("SHADE_TREE_GATEWAY_REGION", "eu"),
         ("SHADE_TREE_GW_WEIGHT", "42"),
     ]);
-    assert!(
-        node.wait_for_log("heartbeat accepted", Duration::from_secs(30)),
-        "{}",
-        node.log.lock().unwrap()
+    // issue 428: while the second Elder has not answered, the first one's acceptance shows
+    let text = wait_for_metrics(
+        metrics_port,
+        &[
+            "shade_tree_heartbeat_elders_accepted 1\n",
+            "shade_tree_heartbeat_elders_pending 1\n",
+        ],
     );
-    // issue 428: while the second Elder is still answering, the first one's acceptance shows
-    let text = metrics(metrics_port);
     assert!(
         !node.log.lock().unwrap().contains("heartbeat rejected"),
-        "the slow Elder answered before the mid-cycle read"
-    );
-    assert!(
-        text.contains("shade_tree_heartbeat_elders_accepted 1\n"),
         "{text}"
     );
-    assert!(
-        text.contains("shade_tree_heartbeat_elders_pending 1\n"),
-        "{text}"
-    );
+    release.store(true, Ordering::SeqCst);
     assert!(node.wait_for_log("announced to 1 of 2 Elder Trees", Duration::from_secs(30)));
     let log = node.log.lock().unwrap().clone();
     assert!(log.contains("not-staked"), "{log}");
-    assert!(log.contains("announced to 1 of 2 Elder Trees"), "{log}");
-    let text = metrics(metrics_port);
+    let text = wait_for_metrics(metrics_port, &["shade_tree_heartbeat_elders_pending 0\n"]);
     assert!(
         text.contains("shade_tree_heartbeat_elders_total 2\n"),
         "{text}"
