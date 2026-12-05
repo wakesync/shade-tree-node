@@ -259,10 +259,14 @@ fn evaluate(rule: Rule, ctx: &mut Context<'_>) -> Option<String> {
             if !ctx.heartbeat {
                 return None;
             }
-            let total = first(&values("shade_tree_heartbeat_elders_total")).unwrap_or(0.0);
-            let accepted = first(&values("shade_tree_heartbeat_elders_accepted")).unwrap_or(0.0);
+            // one snapshot, so an answer landing between two reads cannot fake a refusal
+            let tally = ctx.registry.gauges_now(&[
+                "shade_tree_heartbeat_elders_total",
+                "shade_tree_heartbeat_elders_accepted",
+                "shade_tree_heartbeat_elders_pending",
+            ]);
+            let [total, accepted, pending] = [0, 1, 2].map(|i| tally[i].unwrap_or(0.0));
             // an Elder that has not answered its first announce yet is not a refusal (issue 428)
-            let pending = first(&values("shade_tree_heartbeat_elders_pending")).unwrap_or(0.0);
             (total > 1.0 && accepted > 0.0 && accepted + pending < total)
                 .then(|| format!("{accepted} of {total} Elder Trees accept this node's heartbeat"))
         }

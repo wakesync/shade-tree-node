@@ -142,6 +142,48 @@ fn label_key(labels: &[(&str, &str)]) -> (String, Vec<(String, String)>) {
     (key, sorted)
 }
 
+fn update_in(
+    metrics: &mut BTreeMap<&'static str, Metric>,
+    name: &str,
+    labels: &[(&str, &str)],
+    apply: impl FnOnce(Kind, &mut Series),
+) {
+    let Some(metric) = metrics.get_mut(name) else {
+        return;
+    };
+    let (key, sorted) = label_key(labels);
+    if !metric.series.contains_key(&key) {
+        if metric.series.len() >= MAX_SERIES {
+            return;
+        }
+        metric.series.insert(
+            key.clone(),
+            Series {
+                labels: sorted,
+                value: 0.0,
+                histogram: None,
+            },
+        );
+    }
+    if let Some(series) = metric.series.get_mut(&key) {
+        apply(metric.kind, series);
+    }
+}
+
+// Test-only: runs between the gauges of one `gauges()` publication, standing in for a reader
+// that arrives in the middle of it.
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_GAUGES: std::cell::Cell<Option<fn(&Registry)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn between_gauges(registry: &Registry) {
+    if let Some(observe) = BETWEEN_GAUGES.get() {
+        observe(registry);
+    }
+}
+
 /// Render a value the way JavaScript's `String(number)` does for the values seen here.
 fn format_number(value: f64) -> String {
     if value.is_nan() {
@@ -213,26 +255,7 @@ impl Registry {
 
     fn update(&self, name: &str, labels: &[(&str, &str)], apply: impl FnOnce(Kind, &mut Series)) {
         let mut metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(metric) = metrics.get_mut(name) else {
-            return;
-        };
-        let (key, sorted) = label_key(labels);
-        if !metric.series.contains_key(&key) {
-            if metric.series.len() >= MAX_SERIES {
-                return;
-            }
-            metric.series.insert(
-                key.clone(),
-                Series {
-                    labels: sorted,
-                    value: 0.0,
-                    histogram: None,
-                },
-            );
-        }
-        if let Some(series) = metric.series.get_mut(&key) {
-            apply(metric.kind, series);
-        }
+        update_in(&mut metrics, name, labels, apply);
     }
 
     pub fn counter(&self, name: &str, labels: &[(&str, &str)]) {
@@ -256,6 +279,40 @@ impl Registry {
                 series.value = value;
             }
         });
+    }
+
+    /// Set several unlabelled gauges as one update: a concurrent `render()` or `gauges_now()`
+    /// sees all of them old or all of them new, never a mix (a tally such as accepted and
+    /// pending out of total must not be scraped half-written).
+    pub fn gauges(&self, values: &[(&str, f64)]) {
+        let mut metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, value) in values {
+            if value.is_finite() {
+                update_in(&mut metrics, name, &[], |kind, series| {
+                    if kind == Kind::Gauge {
+                        series.value = *value;
+                    }
+                });
+            }
+            #[cfg(test)]
+            between_gauges(self);
+        }
+    }
+
+    /// The first series of each named counter or gauge, read as one snapshot (`None` when it
+    /// has no series), so rules comparing related gauges never mix two publications.
+    pub fn gauges_now(&self, names: &[&str]) -> Vec<Option<f64>> {
+        let metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        names
+            .iter()
+            .map(|name| {
+                metrics
+                    .get(name)
+                    .filter(|m| m.kind != Kind::Histogram)
+                    .and_then(|m| m.series.values().next())
+                    .map(|s| s.value)
+            })
+            .collect()
     }
 
     pub fn observe(&self, name: &str, seconds: f64) {
@@ -557,6 +614,82 @@ mod tests {
         );
         assert_eq!(format_number(1_791_191_700.779), "1791191700.779");
         assert_eq!(escape_label_value("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<(String, Vec<Option<f64>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ARRIVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    const TALLY: [&str; 3] = [
+        "shade_tree_heartbeat_elders_total",
+        "shade_tree_heartbeat_elders_accepted",
+        "shade_tree_heartbeat_elders_pending",
+    ];
+
+    /// A reader arriving between two gauges of one publication: if the registry lock is free
+    /// there, `render()` and `gauges_now()` both run, exactly as a `/metrics` scrape or the
+    /// alert tick would.
+    fn scrape_mid_publication(registry: &Registry) {
+        ARRIVALS.set(ARRIVALS.get() + 1);
+        if registry.metrics.try_lock().is_err() {
+            return;
+        }
+        let snapshot = (registry.render(), registry.gauges_now(&TALLY));
+        SEEN.with(|seen| seen.borrow_mut().push(snapshot));
+    }
+
+    fn rendered(text: &str, name: &str) -> f64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or_else(|| panic!("{name} missing:\n{text}"))
+    }
+
+    #[test]
+    fn a_tally_is_never_read_half_published() {
+        let registry = Registry::new(
+            "node",
+            "0",
+            "0",
+            &[
+                (TALLY[0], Kind::Gauge, "total"),
+                (TALLY[1], Kind::Gauge, "accepted"),
+                (TALLY[2], Kind::Gauge, "pending"),
+            ],
+        );
+        registry.gauges(&[(TALLY[0], 2.0), (TALLY[1], 0.0), (TALLY[2], 2.0)]);
+        BETWEEN_GAUGES.set(Some(scrape_mid_publication));
+        // the first Elder accepts, then the second refuses: each moves one Elder out of pending
+        registry.gauges(&[(TALLY[1], 1.0), (TALLY[2], 1.0)]);
+        registry.gauges(&[(TALLY[1], 1.0), (TALLY[2], 0.0)]);
+        BETWEEN_GAUGES.set(None);
+        let seen = SEEN.with(|seen| seen.take());
+        // a reader arrived after each of the four gauges written
+        assert_eq!(ARRIVALS.get(), 4);
+        let last = (registry.render(), registry.gauges_now(&TALLY));
+        for (text, now) in seen.iter().chain(std::iter::once(&last)) {
+            let (total, accepted, pending) = (
+                rendered(text, TALLY[0]),
+                rendered(text, TALLY[1]),
+                rendered(text, TALLY[2]),
+            );
+            assert!(
+                accepted + pending <= total,
+                "scrape mixed two tallies:\n{text}"
+            );
+            let (total, accepted, pending) = (now[0].unwrap(), now[1].unwrap(), now[2].unwrap());
+            assert!(
+                accepted + pending <= total,
+                "snapshot mixed two tallies: {now:?}"
+            );
+        }
+        // every reader that arrived mid-publication waited for the lock instead
+        assert!(seen.is_empty());
+        assert_eq!(last.1, vec![Some(2.0), Some(1.0), Some(0.0)]);
+        assert_eq!(
+            registry.gauges_now(&["shade_tree_gateway_unknown"]),
+            vec![None]
+        );
     }
 
     #[test]

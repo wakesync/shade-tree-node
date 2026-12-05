@@ -349,17 +349,12 @@ impl Heartbeat {
                     .join(", ")
             );
         }
-        registry.gauge(
-            "shade_tree_heartbeat_elders_total",
-            &[],
-            bootnodes.len() as f64,
-        );
-        registry.gauge("shade_tree_heartbeat_elders_accepted", &[], 0.0);
-        registry.gauge(
-            "shade_tree_heartbeat_elders_pending",
-            &[],
-            bootnodes.len() as f64,
-        );
+        let elders = bootnodes.len() as f64;
+        registry.gauges(&[
+            ("shade_tree_heartbeat_elders_total", elders),
+            ("shade_tree_heartbeat_elders_accepted", 0.0),
+            ("shade_tree_heartbeat_elders_pending", elders),
+        ]);
         let answers = Mutex::new(vec![Answer::Pending; bootnodes.len()]);
         registry.gauge(
             "shade_tree_heartbeat_last_success_timestamp_seconds",
@@ -421,22 +416,23 @@ impl Heartbeat {
         })
     }
 
-    /// Update the Elders' latest answers and publish the accepted and pending counts, so a
-    /// slow Elder does not hold the others' answers out of `status`.
+    /// Update the Elders' latest answers and publish the accepted and pending counts together,
+    /// so a slow Elder does not hold the others' answers out of `status`.
     fn record_answers(&self, update: impl FnOnce(&mut [Answer])) {
         let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         update(&mut answers);
         let count = |want: Answer| answers.iter().filter(|a| **a == want).count() as f64;
-        self.registry.gauge(
-            "shade_tree_heartbeat_elders_accepted",
-            &[],
-            count(Answer::Accepted),
-        );
-        self.registry.gauge(
-            "shade_tree_heartbeat_elders_pending",
-            &[],
-            count(Answer::Pending),
-        );
+        // one registry update, so a scrape never pairs the new accepted with the old pending
+        self.registry.gauges(&[
+            (
+                "shade_tree_heartbeat_elders_accepted",
+                count(Answer::Accepted),
+            ),
+            (
+                "shade_tree_heartbeat_elders_pending",
+                count(Answer::Pending),
+            ),
+        ]);
     }
 
     pub(crate) fn bootnodes(&self) -> usize {
