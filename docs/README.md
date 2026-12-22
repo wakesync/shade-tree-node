@@ -97,6 +97,7 @@ A browsable HTML build of all of this: `node docs-site/build.mjs` ([`docs-site/`
 | [`OVERVIEW.md`](OVERVIEW.md) | How a request flows, the anonymity ledger per admission path, what is not done |
 | [`adr/`](adr/README.md) | Decision records 0001 to 0013: context, decision, consequences, rejected alternatives |
 | [`design/SESSION-TICKETS.md`](design/SESSION-TICKETS.md) | Session tickets: one proof buys a bounded research session (implemented behind the `sessionTickets` switch; on in the live record) |
+| [`design/ZKAPI-CREDIT-ADMISSION.md`](design/ZKAPI-CREDIT-ADMISSION.md) | Anonymous prepaid credits as a fourth admission path (design and isolated prototype; not wired in) |
 | [`exit-blocking-benchmark.md`](exit-blocking-benchmark.md) | The motivating measurement: 51 Tor exits against web and search destinations |
 | [`ROADMAP.md`](ROADMAP.md) | The forward roadmap |
 

@@ -1,0 +1,20 @@
+# A Foundry project of its own, so nothing here enters the root build, the bytecode manifest,
+# the gas snapshot or Slither. Run from this directory: `forge test`.
+[profile.default]
+src = "contracts"
+test = "test"
+out = "out"
+cache_path = "cache"
+libs = []
+remappings = ["shadenet/=../../contracts/", "shadenet-test/=../../test/"]
+solc_version = "0.8.24"
+optimizer = true
+optimizer_runs = 200
+# The pool reuses the production Poseidon libraries, verifiers and registry by relative import.
+allow_paths = ["../.."]
+fs_permissions = [{ access = "read", path = "./fixtures" }]
+
+[invariant]
+runs = 64
+depth = 64
+fail_on_revert = true

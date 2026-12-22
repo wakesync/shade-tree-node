@@ -608,7 +608,11 @@ Official references: <https://mpp.dev/> and the MPP session/discovery specificat
 
 ## 7. zkAPI / anonymous API usage credits — research track
 
-**Status: theoretical. There is no implementation to integrate today.** Treat zkAPI
+**Status (2026-12-22): zkAPI v2 is public and has a reference implementation, but its redesigned
+circuit has no finished trusted setup. ShadeNet has a design and an isolated prototype for selling
+access as anonymous credits, and nothing wired in: see
+[ZKAPI-CREDIT-ADMISSION.md](design/ZKAPI-CREDIT-ADMISSION.md).** The rest of this section predates
+both. Treat zkAPI
 as a protocol research project that can later become a payment method for ShadeNet, x402,
 or MPP rather than pretending an SDK exists.
 

@@ -32,6 +32,8 @@ const SLOW_SUITES = new Set([
   "paid-access.selftest.mjs",        // anvil + forge + real gateway + real proofs: union roots + slasher routing (T-FEAT-7)
   "registrar.selftest.mjs",          // anvil + forge create + the 402 registrar + shade-tree pay, both rails (T-FEAT-7)
   "deploy-contracts.anvil.selftest.mjs", // anvil --chain-id 1 + forge: libraries, the four contracts, read-back, record (#478 MN1)
+  "credit-admission.selftest.mjs",   // real proofs: credit ticket admission + ledger (research/zkapi-credits, #441)
+  "credit-e2e.selftest.mjs",         // anvil + forge + real proofs: credit deposit, claim, refund, slash (#441)
   "gas-snapshot.selftest.mjs",       // anvil + two forge builds + real Groth16 proofs: per-step gas against docs/audit/gas-snapshot.json
 ]);
 
